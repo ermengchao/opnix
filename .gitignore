@@ -1,0 +1,10 @@
+.direnv/
+/result
+/result-*
+/vendor/
+/opnix
+/.gocache/
+/.nix-cache/
+.idea/
+.vscode/
+.DS_Store
