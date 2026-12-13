@@ -53,7 +53,11 @@
         else "/var/lib/opnix-secrets-${name}/hashes.json"
       )
     ]
-    ++ lib.optional (account.auth.type == "desktop") "${account.outputDir}/${name}/.logs/retrieval.log")
+    ++ lib.optional (account.auth.type == "desktop") "${account.outputDir}/${name}/.logs/retrieval.log"
+    ++ lib.optionals (account.auth.type == "desktop" && account.secrets != {}) [
+      "${account.systemOutputDir}/.publish.lock"
+      "${account.systemOutputDir}/.state/hashes.json"
+    ])
   cfg.accounts);
   prepared =
     lib.mapAttrs (name: account: let
@@ -79,48 +83,82 @@
           then ""
           else secret.group;
       };
+      systemSecrets = lib.mapAttrsToList (key: secret: serialize "system/${key}" account.secretPaths.${key} secret) account.secrets;
+      userSecrets = lib.concatLists (lib.mapAttrsToList (
+          username: secrets:
+            lib.mapAttrsToList (key: secret: serialize "users/${username}/${key}" account.userSecretPaths.${username}.${key} secret) secrets
+        )
+        account.userSecrets);
       secrets =
-        lib.mapAttrsToList (key: secret: serialize "system/${key}" account.secretPaths.${key} secret) account.secrets
-        ++ lib.concatLists (lib.mapAttrsToList (
-            username: secrets:
-              lib.mapAttrsToList (key: secret: serialize "users/${username}/${key}" account.userSecretPaths.${username}.${key} secret) secrets
-          )
-          account.userSecrets);
-      services = lib.unique (lib.concatMap (secret:
-        if lib.isList secret.services
-        then secret.services
-        else lib.attrNames secret.services)
-      secrets);
-      configFile = pkgs.writeText "${unit}.json" (builtins.toJSON {
-        account = name;
-        inherit secrets;
-        auth = lib.filterAttrs (_: value: value != null) account.auth;
-        destinations =
-          if desktop
-          then lib.concatMap (secret: [secret.path] ++ secret.symlinks) secrets
-          else destinations;
-        protectedPaths =
-          if desktop
-          then ["${stateDir}/hashes.json" "${outputDir}/.logs/retrieval.log"]
-          else protectedPaths;
-        errorHandling = account.errorHandling;
-        systemdIntegration = {
-          enable = !desktop;
-          platform =
-            if isDarwin
-            then "launchd"
-            else "systemd";
-          inherit services;
-          restartOnChange = true;
-          changeDetection = {
-            inherit (account.changeDetection) enable;
-            hashFile = "${stateDir}/hashes.json";
-          };
-          errorHandling = account.errorHandling;
+        if desktop
+        then userSecrets
+        else systemSecrets ++ userSecrets;
+      serviceNames = entries:
+        lib.unique (lib.concatMap (secret:
+          if lib.isList secret.services
+          then secret.services
+          else lib.attrNames secret.services)
+        entries);
+      services = serviceNames secrets;
+      integration = enabled: names: hashState: {
+        enable = enabled;
+        platform =
+          if isDarwin
+          then "launchd"
+          else "systemd";
+        services = names;
+        restartOnChange = true;
+        changeDetection = {
+          inherit (account.changeDetection) enable;
+          hashFile = "${hashState}/hashes.json";
         };
+        errorHandling = account.errorHandling;
+      };
+      publishConfig = pkgs.writeText "${unit}-publish.json" (builtins.toJSON {
+        inherit destinations protectedPaths;
+        secrets = systemSecrets;
+        errorHandling = account.errorHandling;
+        systemdIntegration = integration (serviceNames systemSecrets != []) (serviceNames systemSecrets) "${account.systemOutputDir}/.state";
       });
+      publisher = pkgs.writeShellScript "${unit}-publish" ''
+        export PATH=${
+          if isDarwin
+          then "/bin:/usr/bin"
+          else "${pkgs.systemd}/bin"
+        }
+        exec ${package}/bin/opnix publish -config ${publishConfig} -output ${lib.escapeShellArg account.systemOutputDir}
+      '';
+      publishCommand = pkgs.writeShellScript "${unit}-request-publish" ''
+        exec ${
+          if isDarwin
+          then "/usr/bin/sudo"
+          else "/run/wrappers/bin/sudo"
+        } -n -- ${publisher}
+      '';
+      configFile = pkgs.writeText "${unit}.json" (builtins.toJSON ({
+          account = name;
+          inherit secrets;
+          auth = lib.filterAttrs (_: value: value != null) account.auth;
+          destinations =
+            if desktop
+            then lib.concatMap (secret: [secret.path] ++ secret.symlinks) secrets
+            else destinations;
+          protectedPaths =
+            if desktop
+            then ["${stateDir}/hashes.json" "${outputDir}/.logs/retrieval.log"]
+            else protectedPaths;
+          errorHandling = account.errorHandling;
+          systemdIntegration = integration (!desktop) services stateDir;
+        }
+        // lib.optionalAttrs (desktop && systemSecrets != []) {
+          desktopPublish = {
+            config = toString publishConfig;
+            command = toString publishCommand;
+          };
+        }));
     in {
-      inherit unit stateDir secrets services configFile desktop home outputDir;
+      inherit unit stateDir secrets services configFile desktop home outputDir publisher;
+      publishes = desktop && systemSecrets != [];
       intervalSeconds = duration account.polling.interval;
       command = "${package}/bin/opnix secret -config ${configFile} -output ${lib.escapeShellArg outputDir}";
       desktopCommand = pkgs.writeShellScript "${unit}-desktop" ''

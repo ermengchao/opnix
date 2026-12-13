@@ -50,6 +50,14 @@ func (a Auth) Validate() error {
 
 // ValidateAuth checks authentication and the desktop runner's permission boundary.
 func (c *Config) ValidateAuth() error {
+	if publish := c.DesktopPublish; publish != nil {
+		if c.Auth == nil || c.Auth.Method() != "desktop" {
+			return fmt.Errorf("desktopPublish requires desktop authentication")
+		}
+		if !filepath.IsAbs(publish.Config) || !filepath.IsAbs(publish.Command) {
+			return fmt.Errorf("desktopPublish paths must be absolute")
+		}
+	}
 	if c.Auth == nil {
 		if c.Account != "" {
 			return fmt.Errorf("account configuration requires auth; account-level tokenFile is no longer supported")

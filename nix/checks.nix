@@ -125,7 +125,11 @@
         }
       ];
     }).config;
-  moduleTests = import ./tests/accounts.nix {inherit lib pkgs;};
+  linuxPkgs =
+    if pkgs.stdenv.hostPlatform.isLinux
+    then pkgs
+    else import nixpkgs {system = lib.replaceStrings ["-darwin"] ["-linux"] system;};
+  moduleTests = import ./tests/accounts.nix {inherit lib pkgs linuxPkgs;};
 in {
   accounts-module-evaluation = assert lib.all (value: value) (lib.attrValues moduleTests);
     pkgs.runCommand "opnix-accounts-module-evaluation" {} "touch $out";

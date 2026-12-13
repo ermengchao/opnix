@@ -46,6 +46,11 @@ services.onepassword-secrets = {
       reference = "op://Development/GitHub/token";
       mode = "0400";
     };
+    secrets.caddyToken = {
+      reference = "op://Infrastructure/Caddy/token";
+      owner = "caddy";
+      services = [ "caddy" ];
+    };
   };
 };
 ```
@@ -56,12 +61,12 @@ services.onepassword-secrets = {
 用户可能需要确认授权；锁定账号或授权失效后，后续获取可能再次请求确认。
 
 桌面模式不接受 tokenFile，也不使用 `OP_SERVICE_ACCOUNT_TOKEN`。
-只允许 `userSecrets.<auth.user>`，文件 owner 必须是该用户，不支持系统秘密或系统服务联动。
-任务不会提升权限；自定义 path/group/symlinks 仍受该用户的操作系统权限限制。
+`userSecrets` 只允许指定的 `auth.user`，文件归该用户，自定义 path/group/symlinks 受该用户的权限限制。
+`secrets` 可以供系统服务使用。桌面任务获取完整的系统秘密后，通过仅允许调用固定发布命令的 sudo 规则交给 root 写入。
+这条规则只适用于该账号的 `auth.user`，发布命令的目的地和服务操作来自系统配置。
 
-NixOS 生成图形会话内的 systemd 用户服务及可选用户 timer，ConditionUser 限定执行用户。
-nix-darwin 生成 Aqua 会话 LaunchAgent；共享的 agent 定义会先检查实际用户，
-其他用户会直接退出，不调用 SDK 或写文件。token 模式继续使用 root 系统服务/LaunchDaemon。
+NixOS 用用户激活脚本启动指定用户的 systemd 用户服务。nix-darwin 在激活结束时启动该用户的 Aqua LaunchAgent。
+开机时等待用户进入图形会话后再尝试拉取。授权仍可能需要交互。token 模式继续使用 root 系统服务或 LaunchDaemon。
 
 两种模式可以同时存在，desktop 默认输出根目录使用 auth.user 的 home：
 
@@ -70,6 +75,11 @@ nix-darwin 生成 Aqua 会话 LaunchAgent；共享的 agent 定义会先检查�
 
 可用账号级 `outputDir` 覆盖。token 账号默认继承全局 outputDir，Linux 为 `/run/opnix`，
 Darwin 为 `/var/run/opnix`。桌面任务日志写入账号输出目录的 `.logs/retrieval.log`。
+
+桌面系统秘密写到持久目录，NixOS 为 `/var/lib/opnix/desktop/<账号>/system`，macOS 为 `/var/db/opnix/desktop/<账号>/system`。
+系统服务直接读取 `secretPaths` 指向的文件。旧文件在开机和等待授权期间可用，拉取失败会保留旧值。
+发布时逐个替换文件，文件内容变更后可通知 `services` 中的系统服务。首次发布前没有旧文件可用。
+桌面系统秘密使用固定路径，暂不接受自定义 `path`、`symlinks` 或服务 `after`。单次系统秘密发布的 JSON 数据上限为 128 MiB。
 
 Go SDK 0.4.1 的桌面模式需要 CGO，Nix 包和检查已显式启用。
 macOS 需要桌面应用安装在 `/Applications/1Password.app` 或用户的 `Applications` 目录。
@@ -104,7 +114,7 @@ NixOS 和 nix-darwin 共用 `services.onepassword-secrets` 入口。
 | `userSecretPaths.<用户>.<名称>` | 自动计算，只读 | 用户秘密的最终路径 |
 | `polling.enable` | `false` | 是否周期拉取该账号的秘密 |
 | `polling.interval` | `"6h"` | 正整数加 `s`、`min`、`h` 或 `d`，例如 `"30min"` |
-| `changeDetection.enable` | `true` | token 模式按内容变化决定是否通知系统服务；desktop 不使用此系统服务变更检测 |
+| `changeDetection.enable` | `true` | 按系统服务所用秘密的内容变化决定是否发送通知 |
 | `errorHandling.continueOnError` | `true` | 单条秘密失败后继续处理其他条目，但任务仍返回失败 |
 | `errorHandling.maxRetries` | token 为 `2`；desktop 为 `0` | 首次尝试之外的额外重试次数，范围 0–10；桌面授权初始化不自动重试 |
 
@@ -122,7 +132,7 @@ NixOS 和 nix-darwin 共用 `services.onepassword-secrets` 入口。
 | `group` | `null` | 留空时在运行时查询有效 owner 的主组 |
 | `mode` | `"0400"` | 文件权限，使用三位或以 0 开头的四位八进制字符串 |
 | `symlinks` | `[]` | 指向该秘密的显式绝对路径符号链接 |
-| `services` | `[]` | 秘密变化时通知的系统服务，仅 token 模式支持 |
+| `services` | `[]` | 秘密变化时通知的系统服务。桌面账号只在 `secrets` 中支持 |
 
 `services` 可以使用服务名列表，如 `[ "caddy" ]`，也可以使用高级声明：
 
@@ -141,11 +151,11 @@ services.caddy = {
 | `after` | `[]` | 附加 systemd 排序依赖，仅 NixOS 支持 |
 
 Darwin 使用系统 LaunchDaemon 的 label 作为服务名，需要 reload 时必须明确指定 signal，不能填写 after。
-这些接口不控制 systemd 用户服务或用户 LaunchAgent；desktop 条目的 services 必须为空。
+这些接口不控制 systemd 用户服务或用户 LaunchAgent。桌面账号的 `userSecrets` 条目必须留空 `services`。
 
 ## 秘密与路径
 
-系统秘密默认路径：`<账号 outputDir>/<account>/system/<name>`。
+token 模式的系统秘密默认路径为 `<账号 outputDir>/<account>/system/<name>`；桌面系统秘密使用上文的持久目录。
 用户秘密默认路径：`<账号 outputDir>/<account>/users/<username>/<name>`。
 不同账号、不同用户可以使用同名秘密。默认 mode 为 0400；未指定 group 时，运行时查询 owner 主组。
 支持标准 reference、`kind = "field"/"file"`、显式绝对 path 和 symlinks，二进制文件不会转换为文本。
@@ -168,7 +178,7 @@ maxRetries 表示额外重试，范围 0–10；token 默认 2，desktop 默认 
 
 token 账号支持系统服务依赖、内容哈希变更检测、合并通知和信号；通知命令成功后才提交哈希。
 服务操作字段见上述接口表；变更检测不提供整批文件的事务回滚。
-Desktop 不启用系统服务通知或系统哈希状态，不自动重启用户应用。
+桌面系统秘密通过 root 发布任务做内容哈希和服务通知。桌面用户任务不会自动重启用户应用。
 
 ## 独立 Home Manager 接口
 

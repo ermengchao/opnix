@@ -137,22 +137,30 @@ func (s *secretCommand) Run() (runErr error) {
 
 	log.Printf("Initialized 1Password client successfully")
 
-	// Process secrets with detailed progress
-	processor := s.processorFactory(client, s.outputDir)
-	result, processErr := processor.Process(cfg)
-	if result == nil {
-		return fmt.Errorf("account %q: %w", cfg.Account, processErr)
+	var processErr error
+	if len(cfg.Secrets) > 0 {
+		processor := s.processorFactory(client, s.outputDir)
+		result, err := processor.Process(cfg)
+		if result == nil {
+			return fmt.Errorf("account %q: %w", cfg.Account, err)
+		}
+		processErr = err
+		log.Printf("Successfully processed %d secrets to %s", result.ProcessedCount, s.outputDir)
+		processErr = stderrors.Join(processErr, notifyServices(cfg, result.SecretPaths, s.systemdFactory))
 	}
+	if cfg.DesktopPublish != nil {
+		processErr = stderrors.Join(processErr, publishDesktopSecrets(client, cfg.DesktopPublish))
+	}
+	return processErr
+}
 
-	log.Printf("Successfully processed %d secrets to %s", result.ProcessedCount, s.outputDir)
-
-	// Process systemd integration if enabled
+func notifyServices(cfg *config.Config, paths map[string]string, factory func(config.SystemdIntegration) (systemdManager, error)) error {
 	if cfg.SystemdIntegration.Enable {
 		log.Printf("Processing system service integration for %d services", len(cfg.SystemdIntegration.Services))
 
-		systemdManager, err := s.systemdFactory(cfg.SystemdIntegration)
+		systemdManager, err := factory(cfg.SystemdIntegration)
 		if err != nil {
-			return stderrors.Join(processErr, errors.WrapWithSuggestions(
+			return errors.WrapWithSuggestions(
 				err,
 				"Initializing system service integration",
 				"system service integration",
@@ -161,11 +169,11 @@ func (s *secretCommand) Run() (runErr error) {
 					"Check the configured system service definitions",
 					"Verify service manager permissions",
 				},
-			))
+			)
 		}
 
-		if err := systemdManager.ProcessSecretChanges(cfg.Secrets, result.SecretPaths); err != nil {
-			return stderrors.Join(processErr, errors.WrapWithSuggestions(
+		if err := systemdManager.ProcessSecretChanges(cfg.Secrets, paths); err != nil {
+			return errors.WrapWithSuggestions(
 				err,
 				"Processing system service changes",
 				"system service integration",
@@ -175,15 +183,12 @@ func (s *secretCommand) Run() (runErr error) {
 					"Review account service declarations",
 					"Check the platform service logs",
 				},
-			))
+			)
 		}
 
 		log.Printf("Successfully processed system service integration")
 	}
 
-	if processErr != nil {
-		return fmt.Errorf("account %q: %w", cfg.Account, processErr)
-	}
 	return nil
 }
 

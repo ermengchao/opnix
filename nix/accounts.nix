@@ -85,11 +85,11 @@
     ...
   }: let
     account = config;
-    pathFor = prefix: key: secret:
+    pathFor = root: prefix: key: secret:
       normalize (
         if secret.path != null
         then secret.path
-        else "${account.outputDir}/${name}/${prefix}/${key}"
+        else "${root}/${prefix}/${key}"
       );
   in {
     options = {
@@ -142,6 +142,11 @@
         default = {};
         description = "System secrets indexed by their own names.";
       };
+      systemOutputDir = mkOption {
+        type = absolute;
+        readOnly = true;
+        description = "Account system secret root. Desktop system secrets use a persistent system directory.";
+      };
       userSecrets = mkOption {
         type = types.attrsOf (types.submodule ({name, ...}: {freeformType = types.attrsOf (secretType name);}));
         default = {};
@@ -191,8 +196,16 @@
       };
     };
     config = {
-      secretPaths = lib.mapAttrs (pathFor "system") account.secrets;
-      userSecretPaths = lib.mapAttrs (username: lib.mapAttrs (pathFor "users/${username}")) account.userSecrets;
+      systemOutputDir =
+        if account.auth.type == "desktop"
+        then "${
+          if isDarwin
+          then "/var/db"
+          else "/var/lib"
+        }/opnix/desktop/${name}"
+        else "${account.outputDir}/${name}";
+      secretPaths = lib.mapAttrs (pathFor account.systemOutputDir "system") account.secrets;
+      userSecretPaths = lib.mapAttrs (username: lib.mapAttrs (pathFor "${account.outputDir}/${name}" "users/${username}")) account.userSecrets;
     };
   });
   entries = lib.concatLists (lib.mapAttrsToList (
@@ -246,7 +259,17 @@
     ++ lib.optional (account.auth.type == "desktop") {
       path = "${account.outputDir}/${name}/.logs/retrieval.log";
       context = "${name} retrieval log";
-    })
+    }
+    ++ lib.optionals (account.auth.type == "desktop" && account.secrets != {}) [
+      {
+        path = "${account.systemOutputDir}/.publish.lock";
+        context = "${name} publisher lock";
+      }
+      {
+        path = "${account.systemOutputDir}/.state/hashes.json";
+        context = "${name} publisher hash state";
+      }
+    ])
   cfg.accounts);
   requiredDirs =
     [
@@ -264,7 +287,7 @@
             }
           ]
           ++ lib.optional (account.secrets != {}) {
-            path = normalize "${account.outputDir}/${name}/system";
+            path = normalize "${account.systemOutputDir}/system";
             context = "${name} system directory";
           }
           ++ lib.concatLists (lib.mapAttrsToList (username: secrets:
@@ -330,8 +353,11 @@
     account.auth.type
     != "desktop"
     || (
-      account.secrets
-      == {}
+      lib.all (secret:
+        secret.path
+        == null
+        && secret.symlinks == []
+        && (lib.isList secret.services || lib.all (action: action.after == []) (lib.attrValues secret.services))) (lib.attrValues account.secrets)
       && lib.all (username: username == account.auth.user) (lib.attrNames account.userSecrets)
       && lib.all (secrets:
         lib.all (
@@ -377,7 +403,7 @@ in {
     }
     {
       assertion = desktopValid;
-      message = "OpNix: desktop accounts only support auth.user's own userSecrets, owned by that user, without system service actions.";
+      message = "OpNix: desktop accounts can only write auth.user's own userSecrets without service actions. Desktop system secrets use the fixed system directory and do not support path, symlinks or service ordering overrides.";
     }
 
     {

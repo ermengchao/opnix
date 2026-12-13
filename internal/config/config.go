@@ -47,8 +47,15 @@ type SystemdIntegration struct {
 	ErrorHandling   ErrorHandling   `json:"errorHandling"`
 }
 
+// DesktopPublish selects the runtime configuration and command for system publication.
+type DesktopPublish struct {
+	Config  string `json:"config"`
+	Command string `json:"command"`
+}
+
 type Config struct {
 	Auth               *Auth              `json:"auth,omitempty"`
+	DesktopPublish     *DesktopPublish    `json:"desktopPublish,omitempty"`
 	Destinations       []string           `json:"destinations,omitempty"`
 	ProtectedPaths     []string           `json:"protectedPaths,omitempty"`
 	Account            string             `json:"account,omitempty"`
@@ -107,6 +114,9 @@ func Load(path string) (*Config, error) {
 		if config.Secrets[i].Kind == "" {
 			config.Secrets[i].Kind = SecretKindField
 		}
+	}
+	if len(config.Secrets) == 0 && config.DesktopPublish != nil {
+		return &config, nil
 	}
 
 	// Validate the loaded configuration

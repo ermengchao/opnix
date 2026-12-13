@@ -7,10 +7,27 @@
   cfg = config.services.onepassword-secrets;
   runtime = import ./account-runtime.nix {inherit config lib pkgs;};
   prepared = runtime.token;
+  publishers = lib.filterAttrs (_: account: account.publishes) runtime.desktop;
   dependentServices = lib.unique (lib.concatMap (account: account.services) (lib.attrValues prepared));
 in {
   imports = [(import ./accounts.nix {})];
   config = lib.mkIf cfg.enable {
+    assertions = lib.optional (publishers != {}) {
+      assertion = config.security.sudo.enable;
+      message = "OpNix: desktop system secret publication requires the NixOS sudo wrapper.";
+    };
+    security.sudo.extraRules =
+      lib.mapAttrsToList (name: account: {
+        users = [cfg.accounts.${name}.auth.user];
+        runAs = "root";
+        commands = [
+          {
+            command = ''${account.publisher} ""'';
+            options = ["NOPASSWD" "NOSETENV"];
+          }
+        ];
+      })
+      publishers;
     environment.systemPackages = lib.optional (prepared != {}) (lib.lowPrio runtime.package);
     systemd.services = lib.mkMerge ([
         (lib.mapAttrs' (name: account:
@@ -60,6 +77,18 @@ in {
     systemd.tmpfiles.rules = lib.optionals (runtime.desktop != {} && lib.attrByPath ["programs" "_1password-gui" "enable"] false config) [
       "L /opt/1Password - - - - /run/current-system/sw/share/1password"
     ];
+    system.userActivationScripts.opnixDesktopSecrets = lib.mkIf (runtime.desktop != {}) {
+      text = ''
+        if ${pkgs.systemd}/bin/systemctl --user is-active --quiet graphical-session.target; then
+          ${lib.concatStringsSep "\n" (lib.mapAttrsToList (name: account: ''
+            if [ "$(${pkgs.coreutils}/bin/id -un)" = ${lib.escapeShellArg cfg.accounts.${name}.auth.user} ]; then
+              ${pkgs.systemd}/bin/systemctl --user --no-block start ${lib.escapeShellArg "${account.unit}.service"}
+            fi
+          '')
+          runtime.desktop)}
+        fi
+      '';
+    };
     systemd.user.services = lib.mapAttrs' (name: account:
       lib.nameValuePair account.unit {
         description = "OpNix desktop secrets for ${name}";

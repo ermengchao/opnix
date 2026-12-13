@@ -1,12 +1,33 @@
 {
   lib,
   pkgs,
+  linuxPkgs,
 }: let
   stub = {
     options = {
       assertions = lib.mkOption {
         type = lib.types.listOf lib.types.anything;
         default = [];
+      };
+      system.userActivationScripts = lib.mkOption {
+        type = lib.types.attrsOf lib.types.anything;
+        default = {};
+      };
+      system.activationScripts.postActivation.text = lib.mkOption {
+        type = lib.types.lines;
+        default = "";
+      };
+      security.sudo.enable = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+      };
+      security.sudo.extraRules = lib.mkOption {
+        type = lib.types.listOf lib.types.anything;
+        default = [];
+      };
+      security.sudo.extraConfig = lib.mkOption {
+        type = lib.types.nullOr lib.types.lines;
+        default = null;
       };
       environment.systemPackages = lib.mkOption {
         type = lib.types.listOf lib.types.package;
@@ -55,7 +76,10 @@
   };
   evalRaw = platform: options:
     (lib.evalModules {
-      specialArgs = {inherit pkgs;};
+      specialArgs.pkgs =
+        if platform == "darwin"
+        then pkgs
+        else linuxPkgs;
       modules = [
         stub
         (
@@ -119,7 +143,8 @@
   prepared =
     (import ../account-runtime.nix {
       config = linux;
-      inherit lib pkgs;
+      inherit lib;
+      pkgs = linuxPkgs;
     }).prepared;
   runtimeA = builtins.fromJSON prepared.source-A.configFile.text;
   runtimeB = builtins.fromJSON prepared.source_B.configFile.text;
@@ -147,10 +172,29 @@
   };
   desktopLinux = checked (eval "linux" desktopOptions);
   desktopDarwin = checked (eval "darwin" desktopOptions);
+  desktopSystemOptions = {
+    enable = true;
+    accounts.personal =
+      desktopOptions.accounts.personal
+      // {
+        userSecrets = {};
+        secrets.database = field // {services = ["db"];};
+      };
+  };
+  desktopSystemLinux = checked (eval "linux" desktopSystemOptions);
+  desktopSystemDarwin = checked (eval "darwin" desktopSystemOptions);
+  desktopSystemAccount =
+    (import ../account-runtime.nix {
+      config = desktopSystemLinux;
+      inherit lib;
+      pkgs = linuxPkgs;
+    }).desktop.personal;
+  desktopSystemJSON = builtins.fromJSON (builtins.unsafeDiscardStringContext desktopSystemAccount.configFile.text);
   desktopPrepared =
     (import ../account-runtime.nix {
       config = desktopLinux;
-      inherit lib pkgs;
+      inherit lib;
+      pkgs = linuxPkgs;
     }).prepared.personal;
   desktopJSON = builtins.fromJSON desktopPrepared.configFile.text;
   invalidDesktop = overrides:
@@ -195,7 +239,16 @@
         user = "root";
       };
     }));
-    desktop-system-secrets = invalidDesktop {secrets.x = field;};
+    desktop-system-path-override = invalidDesktop {secrets.x = field // {path = "/tmp/database";};};
+    desktop-system-linux-path = desktopSystemLinux.services.onepassword-secrets.accounts.personal.secretPaths.database == "/var/lib/opnix/desktop/personal/system/database";
+    desktop-system-darwin-path = desktopSystemDarwin.services.onepassword-secrets.accounts.personal.secretPaths.database == "/var/db/opnix/desktop/personal/system/database";
+    desktop-system-command = desktopSystemJSON.secrets == [] && desktopSystemJSON ? desktopPublish;
+    desktop-system-linux-rule = let
+      rule = builtins.head desktopSystemLinux.security.sudo.extraRules;
+      command = builtins.head rule.commands;
+    in
+      rule.users == ["alice"] && command.command == ''${desktopSystemAccount.publisher} ""'';
+    desktop-system-darwin-rule = lib.hasInfix "alice ALL=(root) NOPASSWD: NOSETENV:" desktopSystemDarwin.security.sudo.extraConfig;
     desktop-other-user = invalidDesktop {userSecrets.bob.password = field;};
     desktop-other-owner = invalidDesktop {userSecrets.alice.password = field // {owner = "bob";};};
     desktop-system-services = invalidDesktop {userSecrets.alice.password = field // {services = ["caddy"];};};
@@ -207,6 +260,12 @@
       == "alice"
       && !(desktopLinux.systemd.user.services.opnix-secrets-personal.serviceConfig ? User);
     desktop-user-poll = desktopLinux.systemd.user.timers.opnix-secrets-personal.timerConfig.OnUnitInactiveSec == "1800s";
+    desktop-linux-activation = let
+      activation = desktopLinux.system.userActivationScripts.opnixDesktopSecrets.text;
+    in
+      lib.hasInfix "is-active --quiet graphical-session.target" activation
+      && lib.hasInfix "--no-block start opnix-secrets-personal.service" (lib.replaceStrings ["'"] [""] activation);
+    desktop-darwin-activation = lib.hasInfix "kickstart \"gui/$opnixUID/org.nixos.opnix-secrets-personal\"" desktopDarwin.system.activationScripts.postActivation.text;
     desktop-agent =
       desktopDarwin.launchd.agents.opnix-secrets-personal.serviceConfig.StartInterval
       == 1800
